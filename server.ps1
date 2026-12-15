@@ -390,17 +390,96 @@ function Get-BorsaItalianaStockQuote {
     }
     if (-not $url) { return $null }
 
+    $ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    $fetchBorsaHtml = {
+        param([string]$targetUrl)
+        $body = ""
+        try {
+            $lines = & curl.exe -s -L --max-time 10 -A $ua $targetUrl
+            if ($lines) {
+                $body = ($lines -join "`n")
+            }
+        } catch {}
+        if ([string]::IsNullOrWhiteSpace($body) -or $body.Length -lt 500) {
+            try {
+                $resp = Invoke-WebRequest -Uri $targetUrl -UseBasicParsing -TimeoutSec 10 -UserAgent $ua
+                if ($resp -and $resp.Content) {
+                    $body = $resp.Content
+                }
+            } catch {}
+        }
+        return $body
+    }
+
     try {
-        $lines = & curl.exe -s -L --max-time 10 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36" $url
-        $html = $lines -join "`n"
+        $html = & $fetchBorsaHtml $url
 
         $price = $null
         if ($html -match '(?si)<span[^>]*class="[^"]*formatPrice[^"]*"[^>]*>\s*<strong>\s*([0-9.,]+)\s*</strong>') {
             $pStr = $matches[1].Replace(".", "").Replace(",", ".").Trim()
-            $price = [double]::Parse($pStr, [System.Globalization.CultureInfo]::InvariantCulture)
+            $parsedPrice = 0.0
+            if ([double]::TryParse($pStr, [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedPrice) -and $parsedPrice -gt 0) {
+                $price = $parsedPrice
+            }
         } elseif ($html -match '(?si)<span[^>]*class="[^"]*t-text -right[^"]*"[^>]*>\s*([0-9.,]+)\s*</span>') {
             $pStr = $matches[1].Replace(".", "").Replace(",", ".").Trim()
-            $price = [double]::Parse($pStr, [System.Globalization.CultureInfo]::InvariantCulture)
+            $parsedPrice = 0.0
+            if ([double]::TryParse($pStr, [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedPrice) -and $parsedPrice -gt 0) {
+                $price = $parsedPrice
+            }
+        }
+
+        $usedDatiCompleti = $false
+        $dcHtml = ""
+        $dcDateStr = $null
+
+        # Fallback to dati-completi.html when scheda has empty formatPrice (0 intraday trades today)
+        if ($null -eq $price -or $price -le 0) {
+            $effectiveIsin = if ($isin) { $isin.Trim().ToUpper() } else { "" }
+            if (-not $effectiveIsin -and $url -match '([A-Z]{2}[A-Z0-9]{9}[0-9])') {
+                $effectiveIsin = $matches[1].ToUpper()
+            }
+            if (-not $effectiveIsin -and $html -match '(?si)Codice Isin[^<]*(?:<[^>]+>[^<]*){0,4}([A-Z]{2}[A-Z0-9]{9}[0-9])') {
+                $effectiveIsin = $matches[1].ToUpper()
+            }
+
+            if ($effectiveIsin) {
+                $gemDcUrl = "https://www.borsaitaliana.it/borsa/azioni/global-equity-market/dati-completi.html?isin=$effectiveIsin&lang=it"
+                $mtaDcUrl = "https://www.borsaitaliana.it/borsa/azioni/dati-completi.html?isin=$effectiveIsin&lang=it"
+                $isGem = ($url -match 'global-equity-market') -or ($html -match 'Global Equity Market') -or (-not $effectiveIsin.StartsWith("IT"))
+                $dcUrls = if ($isGem) { @($gemDcUrl, $mtaDcUrl) } else { @($mtaDcUrl, $gemDcUrl) }
+
+                foreach ($dcUrl in $dcUrls) {
+                    $dcCandidateHtml = & $fetchBorsaHtml $dcUrl
+                    if ([string]::IsNullOrWhiteSpace($dcCandidateHtml)) { continue }
+
+                    $dcHtml = $dcCandidateHtml
+                    $dcPatterns = @(
+                        '(?si)Prezzo di riferimento\s*</strong>\s*</span>\s*</td>\s*<td>\s*<span[^>]*>\s*([0-9.,]+)(?:\s*(?:&nbsp;|\s)*-\s*(?:&nbsp;|\s)*([0-9]{2}/[0-9]{2}/[0-9]{2}(?:(?:\s|&nbsp;)+[0-9.:]+)?))?',
+                        '(?si)Chiusura Precedente[^<]*</strong>\s*</span>\s*</td>\s*<td>\s*<span[^>]*>\s*([0-9.,]+)',
+                        '(?si)Prezzo ufficiale\s*</strong>\s*</span>\s*</td>\s*<td>\s*<span[^>]*>\s*([0-9.,]+)(?:\s*(?:&nbsp;|\s)*-\s*(?:&nbsp;|\s)*([0-9]{2}/[0-9]{2}/[0-9]{2}))?'
+                    )
+
+                    foreach ($pat in $dcPatterns) {
+                        if ($dcHtml -match $pat) {
+                            $rawPrice = $matches[1]
+                            $rawDcDate = if ($matches.Count -gt 2 -and $matches[2]) { $matches[2] } else { $null }
+                            $pStr = $rawPrice.Replace(".", "").Replace(",", ".").Trim()
+                            $parsedPrice = 0.0
+                            if ([double]::TryParse($pStr, [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedPrice) -and $parsedPrice -gt 0) {
+                                $price = $parsedPrice
+                                $dcDateStr = $rawDcDate
+                                $usedDatiCompleti = $true
+                                break
+                            }
+                        }
+                    }
+
+                    if ($usedDatiCompleti -and $price -gt 0) {
+                        break
+                    }
+                }
+            }
         }
 
         if ($null -eq $price -or $price -le 0) {
@@ -409,54 +488,88 @@ function Get-BorsaItalianaStockQuote {
 
         # Name
         $name = $null
-        if ($html -match '(?si)<h1[^>]*class="[^"]*flola-bold[^"]*"[^>]*>\s*<a[^>]*>\s*([^<]+?)\s*</a>') {
-            $name = $matches[1].Trim()
-        } elseif ($html -match '(?si)<title>\s*Azioni\s*([^:<]+?)\s*:\s*quotazioni') {
-            $name = $matches[1].Trim()
-        } elseif ($html -match '(?si)<title>\s*([^<]+?)\s*-\s*Quotazioni') {
-            $name = $matches[1].Trim()
-        }
-
-        # Percentage change
-        $pctChange = 0.0
-        if ($html -match '(?si)<span[^>]*class="[^"]*percPrice[^"]*"[^>]*>\s*<strong>\s*([+-]?[0-9.,]+)%?\s*</strong>') {
-            $pctStr = $matches[1].Replace("+", "").Replace("%", "").Replace(",", ".").Trim()
-            [double]::TryParse($pctStr, [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pctChange) | Out-Null
-        } elseif ($html -match '(?si)<span[^>]*class="[^"]*t-text -right -(?:assertive|positive)[^"]*">\s*([+-]?[0-9.,]+)%\s*</span>') {
-            $pctStr = $matches[1].Replace("+", "").Replace("%", "").Replace(",", ".").Trim()
-            [double]::TryParse($pctStr, [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pctChange) | Out-Null
-        }
-
-        # Previous close
-        $prevClose = if ($pctChange -ne 0) {
-            [Math]::Round($price / (1.0 + ($pctChange / 100.0)), 4)
-        } else {
-            $price
-        }
-        if ($html -match '(?si)(?:Chiusura Precedente|Prezzo di riferimento|Precedente)[^<]*(?:<[^>]+>[^<]*){0,4}<span[^>]*>\s*([0-9.,]+)\s*</span>') {
-            $prevStr = $matches[1].Replace(".", "").Replace(",", ".").Trim()
-            $parsedPrev = 0.0
-            if ([double]::TryParse($prevStr, [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedPrev) -and $parsedPrev -gt 0) {
-                $prevClose = $parsedPrev
+        foreach ($nameSource in @($html, $dcHtml)) {
+            if ([string]::IsNullOrWhiteSpace($nameSource)) { continue }
+            if ($nameSource -match '(?si)<h1[^>]*class="[^"]*flola-bold[^"]*"[^>]*>\s*<a[^>]*>\s*([^<]+?)\s*</a>') {
+                $name = $matches[1].Trim()
+                break
+            } elseif ($nameSource -match '(?si)<title>\s*Azioni\s*([^:<]+?)\s*:\s*quotazioni') {
+                $name = $matches[1].Trim()
+                break
+            } elseif ($nameSource -match '(?si)<title>\s*([^<]+?)\s*-\s*Quotazioni') {
+                $name = $matches[1].Trim()
+                break
             }
         }
 
-        # Last contract / trade date
-        $tradeDateStr = $null
-        $tradeUnix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        if ($html -match '(?si)Ultimo Contratto:\s*(?:<[^>]+>)*\s*([0-9]{2}/[0-9]{2}/[0-9]{2}(?:&nbsp;|\s)+[0-9.:]+)') {
-            $rawDate = ($matches[1].Replace("&nbsp;", " ") -replace "\s+", " ").Trim()
-            $tradeDateStr = $rawDate
-            try {
-                $dt = [DateTime]::ParseExact($rawDate, "dd/MM/yy HH.mm.ss", [System.Globalization.CultureInfo]::InvariantCulture)
-                $dto = [DateTimeOffset]$dt
-                $tradeUnix = $dto.ToUnixTimeSeconds()
-            } catch {
+        if ($usedDatiCompleti) {
+            $pctChange = 0.0
+            $prevClose = $price
+            $tradeDateStr = $null
+            $tradeUnix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            if ($dcDateStr) {
+                $rawDate = ($dcDateStr.Replace("&nbsp;", " ") -replace "\s+", " ").Trim()
+                $tradeDateStr = $rawDate
                 try {
-                    $dt = [DateTime]::Parse($rawDate)
+                    $dt = [DateTime]::ParseExact($rawDate, "dd/MM/yy HH.mm.ss", [System.Globalization.CultureInfo]::InvariantCulture)
                     $dto = [DateTimeOffset]$dt
                     $tradeUnix = $dto.ToUnixTimeSeconds()
-                } catch {}
+                } catch {
+                    try {
+                        $dt = [DateTime]::ParseExact($rawDate, "dd/MM/yy", [System.Globalization.CultureInfo]::InvariantCulture)
+                        $dto = [DateTimeOffset]$dt
+                        $tradeUnix = $dto.ToUnixTimeSeconds()
+                    } catch {
+                        try {
+                            $dt = [DateTime]::Parse($rawDate)
+                            $dto = [DateTimeOffset]$dt
+                            $tradeUnix = $dto.ToUnixTimeSeconds()
+                        } catch {}
+                    }
+                }
+            }
+        } else {
+            # Percentage change
+            $pctChange = 0.0
+            if ($html -match '(?si)<span[^>]*class="[^"]*percPrice[^"]*"[^>]*>\s*<strong>\s*([+-]?[0-9.,]+)%?\s*</strong>') {
+                $pctStr = $matches[1].Replace("+", "").Replace("%", "").Replace(",", ".").Trim()
+                [double]::TryParse($pctStr, [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pctChange) | Out-Null
+            } elseif ($html -match '(?si)<span[^>]*class="[^"]*t-text -right -(?:assertive|positive)[^"]*">\s*([+-]?[0-9.,]+)%\s*</span>') {
+                $pctStr = $matches[1].Replace("+", "").Replace("%", "").Replace(",", ".").Trim()
+                [double]::TryParse($pctStr, [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pctChange) | Out-Null
+            }
+
+            # Previous close
+            $prevClose = if ($pctChange -ne 0) {
+                [Math]::Round($price / (1.0 + ($pctChange / 100.0)), 4)
+            } else {
+                $price
+            }
+            if ($html -match '(?si)(?:Chiusura Precedente|Prezzo di riferimento|Precedente)[^<]*(?:<[^>]+>[^<]*){0,4}<span[^>]*>\s*([0-9.,]+)\s*</span>') {
+                $prevStr = $matches[1].Replace(".", "").Replace(",", ".").Trim()
+                $parsedPrev = 0.0
+                if ([double]::TryParse($prevStr, [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedPrev) -and $parsedPrev -gt 0) {
+                    $prevClose = $parsedPrev
+                }
+            }
+
+            # Last contract / trade date
+            $tradeDateStr = $null
+            $tradeUnix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            if ($html -match '(?si)Ultimo Contratto:\s*(?:<[^>]+>)*\s*([0-9]{2}/[0-9]{2}/[0-9]{2}(?:&nbsp;|\s)+[0-9.:]+)') {
+                $rawDate = ($matches[1].Replace("&nbsp;", " ") -replace "\s+", " ").Trim()
+                $tradeDateStr = $rawDate
+                try {
+                    $dt = [DateTime]::ParseExact($rawDate, "dd/MM/yy HH.mm.ss", [System.Globalization.CultureInfo]::InvariantCulture)
+                    $dto = [DateTimeOffset]$dt
+                    $tradeUnix = $dto.ToUnixTimeSeconds()
+                } catch {
+                    try {
+                        $dt = [DateTime]::Parse($rawDate)
+                        $dto = [DateTimeOffset]$dt
+                        $tradeUnix = $dto.ToUnixTimeSeconds()
+                    } catch {}
+                }
             }
         }
 

@@ -102,5 +102,21 @@
                      "scraper":  "borsa_italiana_gem",
                      "url":  "https://www.borsaitaliana.it/borsa/search/scheda.html?code=US09857L1089\u0026lang=it",
                      "isin":  "US09857L1089"
+                 },
+    "1CRM.MI":  {
+                    "name":  "Salesforce",
+                    "exchange":  "Milano GEM",
+                    "currency":  "EUR",
+                    "scraper":  "borsa_italiana_gem",
+                    "url":  "https://www.borsaitaliana.it/borsa/search/scheda.html?code=US79466L3024\u0026lang=it",
+                    "isin":  "US79466L3024"
+                },
+    "1GOLD.MI":  {
+                     "name":  "Royal Gold Inc",
+                     "exchange":  "Milano GEM",
+                     "currency":  "EUR",
+                     "scraper":  "borsa_italiana_gem",
+                     "url":  "https://www.borsaitaliana.it/borsa/search/scheda.html?code=US7802871084\u0026lang=it",
+                     "isin":  "US7802871084"
                  }
 }
